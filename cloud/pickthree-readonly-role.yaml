@@ -1,0 +1,171 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  A read-only role pickthree's Cloud Lookups assume from your own GitHub Actions runs (GitHub OIDC, no stored keys),
+  to check a pull request against the live state of the resources your app is deployed with. It grants exact read
+  actions on the name prefixes you give, and denies decryption and secret values outright. Delete the stack to revoke.
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Description: The GitHub user or organisation that owns the repository (e.g. acme).
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]*$"
+  GitHubRepo:
+    Type: String
+    Description: The repository whose pull request reviews may assume the role (e.g. app).
+    AllowedPattern: "^[A-Za-z0-9._-]+$"
+  GitHubOwnerId:
+    Type: String
+    Description: >-
+      The owner's numeric id, for GitHub's immutable OIDC subject (repositories created after 2026-07-15 use it by
+      default). Find it with `gh api repos/<owner>/<repo> --jq .owner.id`.
+    AllowedPattern: "^[0-9]+$"
+  GitHubRepoId:
+    Type: String
+    Description: The repository's numeric id (`gh api repos/<owner>/<repo> --jq .id`).
+    AllowedPattern: "^[0-9]+$"
+  SubjectEvent:
+    Type: String
+    Default: pull_request
+    Description: >-
+      What follows the repository in the OIDC subject. `pull_request` (the default) lets only pull_request runs of
+      this repository assume the role; `environment:<name>` pins it to a GitHub environment instead.
+    AllowedPattern: "^(pull_request|environment:[A-Za-z0-9._-]+)$"
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: >-
+      The ARN of this account's token.actions.githubusercontent.com OIDC provider, if it already has one. Leave
+      empty to create it.
+  RoleName:
+    Type: String
+    Default: pickthree-review-readonly
+    AllowedPattern: "^[\\w+=,.@-]{1,64}$"
+  ParameterPathPrefix:
+    Type: String
+    Default: ""
+    Description: >-
+      SSM parameters under this path may be read (e.g. /myapp/). It ends in `/`, so /myapp/ never grants
+      /myapp-billing/. Empty = no parameters.
+    AllowedPattern: "^(/|/[A-Za-z0-9_.\\-/]*/)?$"
+  SecretNamePrefix:
+    Type: String
+    Default: ""
+    Description: Secrets Manager secrets whose names start with this may be DESCRIBED, never read (e.g. myapp/). Empty = none.
+    AllowedPattern: "^[A-Za-z0-9/_+=.@-]*$"
+  QueueNamePrefix:
+    Type: String
+    Default: ""
+    Description: SQS queues whose names start with this may be described (e.g. myapp-). Empty = none.
+    AllowedPattern: "^[A-Za-z0-9_-]*$"
+  FunctionNamePrefix:
+    Type: String
+    Default: ""
+    Description: Lambda functions whose names start with this may have their configuration read (e.g. myapp-). Empty = none.
+    AllowedPattern: "^[A-Za-z0-9_-]*$"
+  SimulatePrincipalArns:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated ARNs of your app's roles whose permissions a review may check with IAM's policy simulator.
+      Empty = none.
+  LocalPrincipalArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional: an IAM user or role ARN that may assume this role with sts:AssumeRole, for running reviews from a
+      workstation with the same read-only access. Empty = GitHub Actions only.
+
+Conditions:
+  CreateOidcProvider: { "Fn::Equals": [{ Ref: ExistingOidcProviderArn }, ""] }
+  HasParameters: { "Fn::Not": [{ "Fn::Equals": [{ Ref: ParameterPathPrefix }, ""] }] }
+  HasSecrets: { "Fn::Not": [{ "Fn::Equals": [{ Ref: SecretNamePrefix }, ""] }] }
+  HasQueues: { "Fn::Not": [{ "Fn::Equals": [{ Ref: QueueNamePrefix }, ""] }] }
+  HasFunctions: { "Fn::Not": [{ "Fn::Equals": [{ Ref: FunctionNamePrefix }, ""] }] }
+  HasSimulate: { "Fn::Not": [{ "Fn::Equals": [{ Ref: SimulatePrincipalArns }, ""] }] }
+  HasLocalPrincipal: { "Fn::Not": [{ "Fn::Equals": [{ Ref: LocalPrincipalArn }, ""] }] }
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  ReviewRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: { Ref: RoleName }
+      Description: pickthree Cloud Lookups (read-only), assumed by pull request reviews of one repository
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: GitHubActionsPullRequestReviews
+            Effect: Allow
+            Principal:
+              Federated: { "Fn::If": [CreateOidcProvider, { "Fn::GetAtt": [GitHubOidcProvider, Arn] }, { Ref: ExistingOidcProviderArn }] }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Both GitHub OIDC subject formats: the name-only one (older repositories) and the immutable one with
+                # the owner's and repository's ids (the default for repositories created after 2026-07-15).
+                token.actions.githubusercontent.com:sub:
+                  - { "Fn::Sub": "repo:${GitHubOwner}/${GitHubRepo}:${SubjectEvent}" }
+                  - { "Fn::Sub": "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:${SubjectEvent}" }
+          - { "Fn::If": [HasLocalPrincipal, { Sid: LocalReviews, Effect: Allow, Principal: { AWS: { Ref: LocalPrincipalArn } }, Action: sts:AssumeRole }, { Ref: "AWS::NoValue" }] }
+      Policies:
+        - PolicyName: pickthree-cloud-lookups-read-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - "Fn::If":
+                  - HasParameters
+                  - Sid: ReadParameters
+                    Effect: Allow
+                    Action: [ssm:GetParameter, ssm:GetParametersByPath]
+                    Resource:
+                      - { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter${ParameterPathPrefix}*" }
+                  - { Ref: "AWS::NoValue" }
+              - "Fn::If":
+                  - HasSecrets
+                  - Sid: DescribeSecrets
+                    Effect: Allow
+                    Action: [secretsmanager:DescribeSecret]
+                    Resource:
+                      - { "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${SecretNamePrefix}*" }
+                  - { Ref: "AWS::NoValue" }
+              - "Fn::If":
+                  - HasQueues
+                  - Sid: DescribeQueues
+                    Effect: Allow
+                    Action: [sqs:GetQueueUrl, sqs:GetQueueAttributes]
+                    Resource:
+                      - { "Fn::Sub": "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:${QueueNamePrefix}*" }
+                  - { Ref: "AWS::NoValue" }
+              - "Fn::If":
+                  - HasFunctions
+                  - Sid: ReadFunctionConfiguration
+                    Effect: Allow
+                    Action: [lambda:GetFunctionConfiguration]
+                    Resource:
+                      - { "Fn::Sub": "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:${FunctionNamePrefix}*" }
+                  - { Ref: "AWS::NoValue" }
+              - "Fn::If":
+                  - HasSimulate
+                  - Sid: SimulateAppRoles
+                    Effect: Allow
+                    Action: [iam:SimulatePrincipalPolicy]
+                    Resource: { "Fn::Split": [",", { Ref: SimulatePrincipalArns }] }
+                  - { Ref: "AWS::NoValue" }
+              # Never a secret value, whatever else is ever attached to this role.
+              - Sid: NeverSecretValues
+                Effect: Deny
+                Action: [kms:Decrypt, secretsmanager:GetSecretValue, ssm:GetParameterHistory, sqs:ReceiveMessage, lambda:GetFunction]
+                Resource: "*"
+
+Outputs:
+  RoleArn:
+    Description: Put this in .pickthree.yaml as cloud.aws.environments.<name>.role.
+    Value: { "Fn::GetAtt": [ReviewRole, Arn] }
