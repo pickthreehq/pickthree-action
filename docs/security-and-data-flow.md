@@ -119,7 +119,7 @@ only when its author is the repository's owner, a member or a collaborator, and 
 when it reads the comment. Anyone else's comment is ignored, with no answer, so a stranger can't spend your API key
 or steer a review. A question or a reply reaches one answer session only, fenced as data and cut at 4,000 characters,
 read-only over the PR's code; no review session sees it. That session can dismiss one of pickthree's findings only
-when the code it read shows the finding does not hold. The one exception is `@pickthree focus <text>`: up to 500
+when the code it read shows the finding does not hold. The one exception is `@pickthreehq focus <text>`: up to 500
 characters of its text become that review's focus, which, like `--focus`, only the finder sees, never the audit, so a
 focus can't soften the check on what it found. On a PR conversation comment GitHub gives the job your secrets even on
 a fork's PR: pickthree only reads that PR's code, never runs it, and the job checks out the PR's head as it is when
@@ -129,7 +129,7 @@ thread of a fork's PR gets no secrets, and the action skips it.
 **Cost is capped.** In CI one cap bounds the whole run, `budget.maxRunUsd` in the base branch's config (default
 $150). Once a run reaches it, sessions that haven't started are skipped, running ones are asked to submit what they
 have, and the run posts what it has with a notice. Every session also has a turn limit, the findings caps have upper
-bounds, and the README's workflow sets `concurrency` (a new push, or `@pickthree stop`, cancels the review under way) and `timeout-minutes`.
+bounds, and the README's workflow sets `concurrency` (a new push, or `@pickthreehq stop`, cancels the review under way) and `timeout-minutes`.
 
 ## Approvals
 
